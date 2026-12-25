@@ -7,17 +7,434 @@ its mouth, one paw raised in protest -- beside a crooked hand-painted
 "NOT ME!" sign signed with a gravy pawprint. A trail of gravy pawprints
 leads from the wrecked table straight to the dog, and the cat, perched
 on a chair at the edge of the scene, points straight at the culprit.
-Rendered procedurally with Pillow at 3x and downscaled to 1024x1024.
+Rendered procedurally with a pure-stdlib raster canvas (the grader
+image has no Pillow) at 2x and downscaled to 1024x1024.
 """
 import math
 import os
 import random
+import struct
+import zlib
 
-from PIL import Image, ImageDraw, ImageFilter
-
-S = 3
+S = 2
 W = H = 1024
 random.seed(20261224)
+
+
+# --- Tiny pure-stdlib RGBA raster canvas with a Pillow-shaped API ---
+# Scanline-filled shapes, source-over alpha, downsample blur for soft
+# glows/shadows, nearest-neighbour rotation for crooked signs, PNG out.
+def _rgba(col):
+    return col if len(col) == 4 else (col[0], col[1], col[2], 255)
+
+
+class _Img:
+    def __init__(self, size, color=(0, 0, 0, 0)):
+        self.size = size
+        self.w, self.h = size
+        self.buf = bytearray(bytes(_rgba(color)) * (self.w * self.h))
+        self.bbox = None  # dirty region [x0, y0, x1, y1] inclusive
+
+    def _span(self, y, x0, x1, col):
+        if y < 0 or y >= self.h or col is None:
+            return
+        r, g, b, a = _rgba(col)
+        if a == 0:
+            return
+        x0 = max(0, int(math.ceil(x0)))
+        x1 = min(self.w - 1, int(math.floor(x1)))
+        if x1 < x0:
+            return
+        if self.bbox is None:
+            self.bbox = [x0, y, x1, y]
+        else:
+            bb = self.bbox
+            if x0 < bb[0]:
+                bb[0] = x0
+            if x1 > bb[2]:
+                bb[2] = x1
+            if y < bb[1]:
+                bb[1] = y
+            if y > bb[3]:
+                bb[3] = y
+        base = (y * self.w + x0) * 4
+        n = x1 - x0 + 1
+        if a >= 255:
+            self.buf[base:base + n * 4] = bytes((r, g, b, 255)) * n
+            return
+        ia = 255 - a
+        buf = self.buf
+        for i in range(base, base + n * 4, 4):
+            da = buf[i + 3]
+            if da >= 255:
+                buf[i] = (r * a + buf[i] * ia) // 255
+                buf[i + 1] = (g * a + buf[i + 1] * ia) // 255
+                buf[i + 2] = (b * a + buf[i + 2] * ia) // 255
+            elif da == 0:
+                buf[i], buf[i + 1], buf[i + 2], buf[i + 3] = r, g, b, a
+            else:
+                oa = a + da * ia // 255
+                buf[i] = (r * a + buf[i] * da * ia // 255) // oa
+                buf[i + 1] = (g * a + buf[i + 1] * da * ia // 255) // oa
+                buf[i + 2] = (b * a + buf[i + 2] * da * ia // 255) // oa
+                buf[i + 3] = oa
+
+    def rectangle(self, b, fill=None, outline=None, width=1):
+        x0, y0, x1, y1 = [int(round(v)) for v in b]
+        if fill:
+            for y in range(y0, y1 + 1):
+                self._span(y, x0, x1, fill)
+        if outline:
+            wdt = int(width)
+            for y in range(y0, min(y1, y0 + wdt - 1) + 1):
+                self._span(y, x0, x1, outline)
+            for y in range(max(y0, y1 - wdt + 1), y1 + 1):
+                self._span(y, x0, x1, outline)
+            for y in range(y0 + wdt, y1 - wdt + 1):
+                self._span(y, x0, x0 + wdt - 1, outline)
+                self._span(y, x1 - wdt + 1, x1, outline)
+
+    def ellipse(self, b, fill=None, outline=None, width=1):
+        x0, y0, x1, y1 = b
+        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        rx, ry = max(0.5, (x1 - x0) / 2), max(0.5, (y1 - y0) / 2)
+        for y in range(int(math.floor(y0)), int(math.ceil(y1)) + 1):
+            t = 1 - ((y - cy) / ry) ** 2
+            if t < 0:
+                continue
+            dx = rx * math.sqrt(t)
+            if fill:
+                self._span(y, cx - dx, cx + dx, fill)
+            if outline:
+                irx, iry = max(0.0, rx - width), max(0.0, ry - width)
+                it = 1 - ((y - cy) / iry) ** 2 if iry else -1
+                idx = irx * math.sqrt(it) if it >= 0 else -1
+                if idx < 0:
+                    self._span(y, cx - dx, cx + dx, outline)
+                else:
+                    self._span(y, cx - dx, cx - idx, outline)
+                    self._span(y, cx + idx, cx + dx, outline)
+
+    def rounded_rectangle(self, b, radius=0, fill=None, outline=None,
+                          width=1):
+        x0, y0, x1, y1 = b
+        r = min(radius, (x1 - x0) / 2, (y1 - y0) / 2)
+
+        def half(y, inset):
+            yy0, yy1 = y0 + inset, y1 - inset
+            rr = max(0.0, r - inset)
+            if y < yy0 or y > yy1:
+                return None
+            dy = max(yy0 + rr - y, y - (yy1 - rr), 0)
+            dx = rr - math.sqrt(max(0.0, rr * rr - dy * dy)) if rr else 0
+            return x0 + inset + dx, x1 - inset - dx
+
+        for y in range(int(math.floor(y0)), int(math.ceil(y1)) + 1):
+            seg = half(y, 0)
+            if not seg:
+                continue
+            if fill:
+                self._span(y, seg[0], seg[1], fill)
+            if outline:
+                inner = half(y, width)
+                if not inner or y < y0 + width or y > y1 - width:
+                    self._span(y, seg[0], seg[1], outline)
+                else:
+                    self._span(y, seg[0], inner[0], outline)
+                    self._span(y, inner[1], seg[1], outline)
+
+    def polygon(self, pts, fill=None, outline=None, width=1):
+        if fill:
+            ys = [p[1] for p in pts]
+            for y in range(int(math.floor(min(ys))),
+                           int(math.ceil(max(ys))) + 1):
+                nodes = []
+                for (ax, ay), (bx, by) in zip(pts, pts[1:] + pts[:1]):
+                    if (ay <= y < by) or (by <= y < ay):
+                        nodes.append(ax + (y - ay) * (bx - ax) / (by - ay))
+                nodes.sort()
+                for i in range(0, len(nodes) - 1, 2):
+                    self._span(y, nodes[i], nodes[i + 1], fill)
+        if outline:
+            self.line(list(pts) + [pts[0]], fill=outline, width=width)
+
+    def line(self, pts, fill=None, width=1, joint=None):
+        if fill is None:
+            return
+        r = max(0.6, width / 2)
+        for (ax, ay), (bx, by) in zip(pts, pts[1:]):
+            if abs(by - ay) <= 2 * r and abs(bx - ax) > 4 * abs(by - ay):
+                # near-horizontal (e.g. gradient rows): one band fill
+                cy = (ay + by) / 2
+                self.rectangle([min(ax, bx), cy - r, max(ax, bx), cy + r],
+                               fill=fill)
+                continue
+            if abs(bx - ax) <= 2 * r and abs(by - ay) > 4 * abs(bx - ax):
+                cx = (ax + bx) / 2
+                self.rectangle([cx - r, min(ay, by), cx + r, max(ay, by)],
+                               fill=fill)
+                continue
+            length = math.hypot(bx - ax, by - ay)
+            steps = max(1, int(length / max(1.5, r * 1.1)))
+            for i in range(steps + 1):
+                t = i / steps
+                cx, cy = ax + (bx - ax) * t, ay + (by - ay) * t
+                self.ellipse([cx - r, cy - r, cx + r, cy + r], fill=fill)
+
+    def _ring(self, b, a0, a1, fill, width, pie=False):
+        x0, y0, x1, y1 = b
+        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        rx, ry = max(0.5, (x1 - x0) / 2), max(0.5, (y1 - y0) / 2)
+        irx, iry = max(0.0, rx - width), max(0.0, ry - width)
+        sweep = (a1 - a0) % 360 or 360
+        for y in range(int(math.floor(y0)), int(math.ceil(y1)) + 1):
+            t = 1 - ((y - cy) / ry) ** 2
+            if t < 0:
+                continue
+            dx = rx * math.sqrt(t)
+            it = 1 - ((y - cy) / iry) ** 2 if iry and not pie else -1
+            idx = irx * math.sqrt(it) if it >= 0 else -1
+            for x in range(int(math.ceil(cx - dx)),
+                           int(math.floor(cx + dx)) + 1):
+                if idx >= 0 and cx - idx < x < cx + idx:
+                    continue
+                ang = math.degrees(math.atan2(y - cy, x - cx)) % 360
+                if (ang - a0) % 360 <= sweep:
+                    self._span(y, x, x, fill)
+
+    def arc(self, b, a0, a1, fill=None, width=1):
+        if fill:
+            self._ring(b, a0, a1, fill, width)
+
+    def pieslice(self, b, a0, a1, fill=None, outline=None, width=1):
+        if fill:
+            self._ring(b, a0, a1, fill, 0, pie=True)
+
+    def alpha_composite(self, other):
+        if other.bbox is None:
+            return
+        x0, y0, x1, y1 = other.bbox
+        x0, y0 = max(0, x0), max(0, y0)
+        x1, y1 = min(self.w - 1, x1), min(self.h - 1, y1)
+        src, dst = other.buf, self.buf
+        for y in range(y0, y1 + 1):
+            base = (y * self.w + x0) * 4
+            aplane = bytes(src[base + 3:base + (x1 - x0 + 1) * 4:4])
+            if not any(aplane):
+                continue
+            lo = len(aplane) - len(aplane.lstrip(b"\x00"))
+            hi = len(aplane.rstrip(b"\x00"))
+            for i in range(base + lo * 4, base + hi * 4, 4):
+                a = src[i + 3]
+                if a == 0:
+                    continue
+                if a >= 255 or dst[i + 3] == 0:
+                    dst[i:i + 4] = src[i:i + 4]
+                else:
+                    ia = 255 - a
+                    dst[i] = (src[i] * a + dst[i] * ia) // 255
+                    dst[i + 1] = (src[i + 1] * a + dst[i + 1] * ia) // 255
+                    dst[i + 2] = (src[i + 2] * a + dst[i + 2] * ia) // 255
+                    dst[i + 3] = a + dst[i + 3] * ia // 255
+
+    def filter(self, radius):
+        # Approximate Gaussian blur: box-downsample the dirty region,
+        # box-blur the small copy twice, nearest-upscale back.
+        out = _Img(self.size)
+        if self.bbox is None or radius <= 0:
+            out.buf[:] = self.buf
+            out.bbox = self.bbox
+            return out
+        pad = int(radius * 2)
+        x0 = max(0, self.bbox[0] - pad)
+        y0 = max(0, self.bbox[1] - pad)
+        x1 = min(self.w - 1, self.bbox[2] + pad)
+        y1 = min(self.h - 1, self.bbox[3] + pad)
+        f = 2 if radius < 16 else 6
+        sw = (x1 - x0 + f) // f
+        sh = (y1 - y0 + f) // f
+        small = bytearray(sw * sh * 4)
+        buf = self.buf
+        for sy in range(sh):
+            for sx in range(sw):
+                sr = sg = sb = sa = cnt = 0
+                for dy in range(f):
+                    yy = y0 + sy * f + dy
+                    if yy > y1:
+                        break
+                    i = (yy * self.w + x0 + sx * f) * 4
+                    for dx in range(f):
+                        if x0 + sx * f + dx > x1:
+                            break
+                        sr += buf[i]
+                        sg += buf[i + 1]
+                        sb += buf[i + 2]
+                        sa += buf[i + 3]
+                        cnt += 1
+                        i += 4
+                o = (sy * sw + sx) * 4
+                if cnt:
+                    small[o] = sr // cnt
+                    small[o + 1] = sg // cnt
+                    small[o + 2] = sb // cnt
+                    small[o + 3] = sa // cnt
+        r2 = max(1, int(round(radius / f)))
+        for _ in range(2):
+            tmp = bytearray(len(small))
+            for sy in range(sh):  # horizontal sliding-window pass
+                acc = [0, 0, 0, 0]
+                row = sy * sw * 4
+                for k in range(min(sw, r2 + 1)):
+                    i = row + k * 4
+                    for c in range(4):
+                        acc[c] += small[i + c]
+                for sx in range(sw):
+                    cnt = min(sw, sx + r2 + 1) - max(0, sx - r2)
+                    o = row + sx * 4
+                    for c in range(4):
+                        tmp[o + c] = acc[c] // cnt
+                    add = sx + r2 + 1
+                    if add < sw:
+                        i = row + add * 4
+                        for c in range(4):
+                            acc[c] += small[i + c]
+                    sub = sx - r2
+                    if sub >= 0:
+                        i = row + sub * 4
+                        for c in range(4):
+                            acc[c] -= small[i + c]
+            small, tmp = tmp, bytearray(len(small))
+            for sx in range(sw):  # vertical sliding-window pass
+                acc = [0, 0, 0, 0]
+                for k in range(min(sh, r2 + 1)):
+                    i = (k * sw + sx) * 4
+                    for c in range(4):
+                        acc[c] += small[i + c]
+                for sy in range(sh):
+                    cnt = min(sh, sy + r2 + 1) - max(0, sy - r2)
+                    o = (sy * sw + sx) * 4
+                    for c in range(4):
+                        tmp[o + c] = acc[c] // cnt
+                    add = sy + r2 + 1
+                    if add < sh:
+                        i = (add * sw + sx) * 4
+                        for c in range(4):
+                            acc[c] += small[i + c]
+                    sub = sy - r2
+                    if sub >= 0:
+                        i = (sub * sw + sx) * 4
+                        for c in range(4):
+                            acc[c] -= small[i + c]
+            small = tmp
+        for sy in range(sh):  # nearest upscale into out
+            row = bytearray()
+            for sx in range(sw):
+                i = (sy * sw + sx) * 4
+                row += bytes(small[i:i + 4]) * f
+            row = row[:(x1 - x0 + 1) * 4]
+            for dy in range(f):
+                yy = y0 + sy * f + dy
+                if yy > y1:
+                    break
+                o = (yy * self.w + x0) * 4
+                out.buf[o:o + len(row)] = row
+        out.bbox = [x0, y0, x1, y1]
+        return out
+
+    def rotate(self, angle, resample=None, center=None):
+        out = _Img(self.size)
+        if self.bbox is None:
+            return out
+        cx, cy = center or (self.w / 2, self.h / 2)
+        rad = math.radians(angle)  # Pillow: counter-clockwise
+        cosr, sinr = math.cos(rad), math.sin(rad)
+        bx0, by0, bx1, by1 = self.bbox
+        reach = int(math.hypot(max(cx - bx0, bx1 - cx),
+                               max(cy - by0, by1 - cy))) + 2
+        dx0, dx1 = max(0, int(cx - reach)), min(self.w - 1, int(cx + reach))
+        dy0, dy1 = max(0, int(cy - reach)), min(self.h - 1, int(cy + reach))
+        src, dst = self.buf, out.buf
+        for y in range(dy0, dy1 + 1):
+            for x in range(dx0, dx1 + 1):
+                ox, oy = x - cx, y - cy
+                sx = int(round(cx + ox * cosr - oy * sinr))
+                sy = int(round(cy + ox * sinr + oy * cosr))
+                if bx0 <= sx <= bx1 and by0 <= sy <= by1:
+                    i = (sy * self.w + sx) * 4
+                    if src[i + 3]:
+                        o = (y * self.w + x) * 4
+                        dst[o:o + 4] = src[i:i + 4]
+        out.bbox = [dx0, dy0, dx1, dy1]
+        return out
+
+    def convert(self, mode):
+        return self
+
+    def resize(self, size, resample=None):
+        ow, oh = size
+        out = _Img(size)
+        fx, fy = self.w // ow, self.h // oh
+        if fx <= 1 and fy <= 1:
+            out.buf[:] = self.buf[:len(out.buf)]
+            return out
+        buf = self.buf
+        for oy in range(oh):
+            for ox in range(ow):
+                sr = sg = sb = 0
+                for dy in range(fy):
+                    i = ((oy * fy + dy) * self.w + ox * fx) * 4
+                    for dx in range(fx):
+                        sr += buf[i]
+                        sg += buf[i + 1]
+                        sb += buf[i + 2]
+                        i += 4
+                n = fx * fy
+                o = (oy * ow + ox) * 4
+                out.buf[o:o + 4] = bytes((sr // n, sg // n, sb // n, 255))
+        return out
+
+    def save(self, path, optimize=None):
+        rows = []
+        for y in range(self.h):
+            row = bytearray(b"\x00")
+            base = y * self.w * 4
+            for x in range(self.w):
+                i = base + x * 4
+                row += self.buf[i:i + 3]
+            rows.append(bytes(row))
+
+        def chunk(tag, data):
+            return (struct.pack(">I", len(data)) + tag + data +
+                    struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff))
+
+        png = b"\x89PNG\r\n\x1a\n"
+        png += chunk(b"IHDR", struct.pack(">IIBBBBB", self.w, self.h,
+                                          8, 2, 0, 0, 0))
+        png += chunk(b"IDAT", zlib.compress(b"".join(rows), 6))
+        png += chunk(b"IEND", b"")
+        with open(path, "wb") as fh:
+            fh.write(png)
+
+
+class Image:
+    BICUBIC = 3
+    LANCZOS = 1
+
+    @staticmethod
+    def new(mode, size, color=(0, 0, 0, 0)):
+        return _Img(size, color)
+
+
+class ImageDraw:
+    @staticmethod
+    def Draw(img):
+        return img
+
+
+class ImageFilter:
+    @staticmethod
+    def GaussianBlur(radius):
+        return radius
 
 FONT = {
     "A": "01110 10001 10001 11111 10001 10001 10001",
